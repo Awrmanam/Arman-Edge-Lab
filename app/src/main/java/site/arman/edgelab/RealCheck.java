@@ -42,7 +42,7 @@ final class RealCheck {
         r.address=uri.getHost();r.port=uri.getPort()==-1?443:uri.getPort();if(r.port<1||r.port>65535)throw new IllegalArgumentException("Invalid port");
         Map<String,String> q=new LinkedHashMap<>();
         if(uri.getRawQuery()!=null)for(String pair:uri.getRawQuery().split("&")){int sep=pair.indexOf('=');if(sep<0)continue;String k=URLDecoder.decode(pair.substring(0,sep),"UTF-8");String v=URLDecoder.decode(pair.substring(sep+1),"UTF-8");if(q.put(k,v)!=null)throw new IllegalArgumentException("Duplicate link option");}
-        Set<String> supported=new HashSet<>(Arrays.asList("type","security","encryption","host","path","sni","fp","alpn","mode","flow","extra","allowInsecure","insecure"));
+        Set<String> supported=new HashSet<>(Arrays.asList("type","security","encryption","host","path","sni","fp","alpn","mode","flow","extra","allowInsecure","insecure","pcs","vcn"));
         for(String k:q.keySet())if(!supported.contains(k))throw new IllegalArgumentException("Link has an unsupported option; reference test was not started");
         if(!"xhttp".equals(q.get("type"))||!"tls".equals(q.get("security"))||!"none".equals(q.getOrDefault("encryption","none")))throw new IllegalArgumentException("Reference supports VLESS + XHTTP + TLS, encryption=none");
         if(!Arrays.asList("0","false","").contains(q.getOrDefault("allowInsecure","0"))||!Arrays.asList("0","false","").contains(q.getOrDefault("insecure","0")))throw new IllegalArgumentException("Insecure TLS is not supported");
@@ -50,11 +50,17 @@ final class RealCheck {
         if(!Arrays.asList("auto","packet-up","stream-up","stream-one").contains(r.mode))throw new IllegalArgumentException("Unsupported XHTTP mode");
         if(!r.path.startsWith("/")||r.path.indexOf('\r')>=0||r.path.indexOf('\n')>=0)throw new IllegalArgumentException("Invalid XHTTP path");
         JSONObject tls=obj("serverName",r.sni);
+        if(q.containsKey("pcs")&&!q.get("pcs").isEmpty()){
+            String pin=q.get("pcs");
+            for(String part:pin.split(",",-1))if(!part.replace(":","").matches("(?i)[0-9a-f]{64}"))throw new IllegalArgumentException("Invalid certificate SHA-256 pin");
+            tls.put("pinnedPeerCertSha256",pin);
+        }
+        if(q.containsKey("vcn")&&!q.get("vcn").isEmpty())tls.put("verifyPeerCertByName",q.get("vcn"));
         if(q.containsKey("fp")&&!q.get("fp").isEmpty())tls.put("fingerprint",q.get("fp"));
         if(q.containsKey("alpn")&&!q.get("alpn").isEmpty()){JSONArray a=new JSONArray();for(String p:q.get("alpn").split(",")){if(!p.equals("h2")&&!p.equals("http/1.1"))throw new IllegalArgumentException("Unsupported ALPN");a.put(p);}tls.put("alpn",a);}
         JSONObject xhttp=obj("host",r.host,"path",r.path,"mode",r.mode);
         // Keep the supported padding parameter without importing arbitrary nested endpoints or headers.
-        if(q.containsKey("extra")&&!q.get("extra").isEmpty()){JSONObject e=new JSONObject(q.get("extra"));Iterator<String> keys=e.keys();while(keys.hasNext())if(!keys.next().equals("xPaddingBytes"))throw new IllegalArgumentException("Unsupported XHTTP extra option");xhttp.put("extra",e);}
+        if(q.containsKey("extra")&&!q.get("extra").isEmpty()){JSONObject e=new JSONObject(q.get("extra"));if(e.has("mode")){if(!e.getString("mode").equals(r.mode))throw new IllegalArgumentException("Conflicting XHTTP mode");e.remove("mode");}Iterator<String> keys=e.keys();while(keys.hasNext())if(!keys.next().equals("xPaddingBytes"))throw new IllegalArgumentException("Unsupported XHTTP extra option");xhttp.put("extra",e);}
         JSONObject user=obj("id",r.uuid,"encryption","none");if(q.containsKey("flow")&&!q.get("flow").isEmpty())user.put("flow",q.get("flow"));
         JSONObject settings=obj("vnext",arr(obj("address",r.address,"port",r.port,"users",arr(user))));
         r.outbound=obj("protocol","vless","settings",settings,"streamSettings",obj("network","xhttp","security","tls","tlsSettings",tls,"xhttpSettings",xhttp));
