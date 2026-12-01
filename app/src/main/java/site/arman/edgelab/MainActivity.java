@@ -87,7 +87,7 @@ public final class MainActivity extends Activity {
         new Thread(()->{
             File dir=new File(getFilesDir(),"reference-"+System.currentTimeMillis());dir.mkdirs();lastFolder=dir;String report;boolean ok=false;
             update("Reference / Xray",0,1);
-            try{report=net+"\n"+new RealCheck(this).reference(ref,dir,cancelled);ok=report.contains("\nResult: REAL_OK\n");}catch(Exception e){report="Reference error: "+RealCheck.clean(e.toString(),ref.uuid);}
+            try{report=net+"\n"+new RealCheck(this).reference(ref,dir,cancelled);ok=!cancelled.get()&&new File(dir,"working-reference.json").isFile()&&report.contains("\nResult: REAL_OK\n");}catch(Exception e){report="Reference error: "+RealCheck.clean(e.toString(),ref.uuid);}
             try{File file=new File(dir,"report.txt");try(FileOutputStream out=new FileOutputStream(file)){out.write(report.getBytes(StandardCharsets.UTF_8));}lastReport=file;}catch(Exception e){line("Could not save report");}
             line(report);final boolean success=ok;runOnUiThread(()->{running=false;start.setEnabled(true);referenceButton.setEnabled(true);stop.setEnabled(false);share.setEnabled(lastReport!=null);copyConfig.setEnabled(success);progress.setProgress(1);status.setText(cancelled.get()?"Cancelled":success?"Reference: REAL_OK":"Reference failed — save report");});
         },"edge-reference").start();
