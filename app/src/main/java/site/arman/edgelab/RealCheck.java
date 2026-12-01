@@ -47,6 +47,7 @@ final class RealCheck {
         if(!"xhttp".equals(q.get("type"))||!"tls".equals(q.get("security"))||!"none".equals(q.getOrDefault("encryption","none")))throw new IllegalArgumentException("Reference supports VLESS + XHTTP + TLS, encryption=none");
         if(!Arrays.asList("0","false","").contains(q.getOrDefault("allowInsecure","0"))||!Arrays.asList("0","false","").contains(q.getOrDefault("insecure","0")))throw new IllegalArgumentException("Insecure TLS is not supported");
         r.sni=q.getOrDefault("sni",r.address);r.host=q.getOrDefault("host","");r.path=q.getOrDefault("path","/");r.mode=q.getOrDefault("mode","auto");
+        if(r.sni.matches("(?s).*[\u0000-\u0020\u007f].*")||r.host.matches("(?s).*[\u0000-\u0020\u007f].*"))throw new IllegalArgumentException("Invalid TLS or HTTP hostname");
         if(!Arrays.asList("auto","packet-up","stream-up","stream-one").contains(r.mode))throw new IllegalArgumentException("Unsupported XHTTP mode");
         if(!r.path.startsWith("/")||r.path.indexOf('\r')>=0||r.path.indexOf('\n')>=0)throw new IllegalArgumentException("Invalid XHTTP path");
         JSONObject tls=obj("serverName",r.sni);
@@ -76,6 +77,42 @@ final class RealCheck {
     }
     private static String detail(File log,String uuid){if(log==null)return "";try(RandomAccessFile in=new RandomAccessFile(log,"r")){int n=(int)Math.min(in.length(),16384);in.seek(in.length()-n);byte[] b=new byte[n];in.readFully(b);return clean(new String(b,StandardCharsets.UTF_8),uuid);}catch(Exception e){return "";}}
     private static final class Outcome {String state="NOT_RUN",detail="";long elapsed;}
+    // Classify only observed core evidence; never infer which HTTP hop generated a 500.
+    static String diagnose(String state,String log){
+        if("REAL_OK".equals(state))return "PROXY_PAYLOAD_VERIFIED";
+        if("CANCELLED".equals(state))return "CANCELLED";
+        if(state.startsWith("CORE_")||state.startsWith("CONFIG_"))return state;
+        for(String line:log.split("\n")){
+            String l=line.toLowerCase(Locale.ROOT);
+            if(l.contains("500")&&(l.contains("failed to send upload")||l.contains("packet-up")||l.contains("stream-up")||l.contains("splithttp")))
+                return "XHTTP_HTTP_500_HOP_UNKNOWN";
+        }
+        String l=log.toLowerCase(Locale.ROOT);
+        if(l.contains("certificate")&&(l.contains("expired")||l.contains("unknown authority")||l.contains("not valid")||l.contains("mismatch")||l.contains("verify")||l.contains("failed")))
+            return "CERTIFICATE_VALIDATION_ERROR";
+        if(l.contains("handshake")||l.contains("tls:"))return "TLS_OR_HANDSHAKE_ERROR";
+        if(state.startsWith("PROBE_"))return state;
+        if(l.contains("timeout")||l.contains("deadline exceeded"))return "TIMEOUT_HOP_UNKNOWN";
+        return "PROXY_FAILURE_HOP_UNKNOWN";
+    }
+    private static HttpsURLConnection probe(String url,Proxy proxy)throws IOException{
+        HttpsURLConnection c=(HttpsURLConnection)new URL(url).openConnection(proxy);
+        c.setInstanceFollowRedirects(false);c.setConnectTimeout(10000);c.setReadTimeout(10000);
+        c.setUseCaches(false);c.setRequestProperty("Cache-Control","no-cache, no-store");
+        c.setRequestProperty("Connection","close");
+        return c;
+    }
+    private static String settingsEvidence(JSONObject outbound)throws JSONException{
+        JSONObject stream=outbound.getJSONObject("streamSettings");
+        JSONObject tls=stream.getJSONObject("tlsSettings"),x=stream.getJSONObject("xhttpSettings");
+        JSONObject extra=x.optJSONObject("extra");
+        return "TLS verification: "+(tls.has("pinnedPeerCertSha256")?"explicit certificate pin (Xray may replace normal PKI verification)":"normal core verification (no explicit pin)")
+            +"\nConfigured ALPN: "+tls.optString("alpn","core default")
+            +"\nConfigured cipher suites: "+tls.optString("cipherSuites","core default")
+            +"\nFingerprint: "+tls.optString("fingerprint","core default")
+            +"\nXHTTP mode: "+x.optString("mode","auto")+" | Path has query: "+x.optString("path").contains("?")
+            +" | Padding: "+(extra==null?"core default":extra.optString("xPaddingBytes","core default"))+"\n";
+    }
     private Outcome execute(JSONObject outbound,String uuid,AtomicBoolean cancelled){
         Outcome o=new Outcome();File executable=new File(context.getApplicationInfo().nativeLibraryDir,"libxray.so");Process p=null;File cfg=null,log=null;String phase="CORE";long t=System.nanoTime();
         try{
@@ -83,6 +120,7 @@ final class RealCheck {
             int port;try(ServerSocket s=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){port=s.getLocalPort();}
             cfg=File.createTempFile("core-",".json",context.getCacheDir());log=File.createTempFile("core-",".log",context.getCacheDir());
             try(FileOutputStream out=new FileOutputStream(cfg)){out.write(wrap(outbound,port,"debug").toString().getBytes(StandardCharsets.UTF_8));}
+            o.detail+=settingsEvidence(outbound);
             phase="CONFIG";
             p=new ProcessBuilder(executable.getAbsolutePath(),"run","-test","-config",cfg.getAbsolutePath()).redirectErrorStream(true).redirectOutput(log).start();
             if(!p.waitFor(8,TimeUnit.SECONDS)){o.state="CONFIG_TIMEOUT";return o;}
@@ -95,14 +133,40 @@ final class RealCheck {
             }
             if(!ready){o.state=cancelled.get()?"CANCELLED":"CORE_START_TIMEOUT";return o;}
             phase="PROXY_HTTPS";Proxy proxy=new Proxy(Proxy.Type.HTTP,new InetSocketAddress("127.0.0.1",port));
-            for(int i=0;i<2;i++){
-                if(cancelled.get()){o.state="CANCELLED";return o;}
-                HttpsURLConnection c=(HttpsURLConnection)new URL("https://www.gstatic.com/generate_204").openConnection(proxy);
-                try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(10000);c.setReadTimeout(10000);c.setRequestProperty("Connection","close");int code=c.getResponseCode();o.detail+="HTTPS attempt "+(i+1)+": "+code+"\n";if(code!=204){o.state="REAL_HTTP_"+code;return o;}}finally{c.disconnect();}
-            }
+            if(cancelled.get()){o.state="CANCELLED";return o;}
+            HttpsURLConnection c=probe("https://www.gstatic.com/generate_204?edge="+UUID.randomUUID(),proxy);
+            try{
+                int code=c.getResponseCode();o.detail+="HTTPS reachability status: "+code+"\n";
+                if(code!=204){o.state="PROBE_REACHABILITY_HTTP_"+code;return o;}
+            }finally{c.disconnect();}
+            if(cancelled.get()){o.state="CANCELLED";return o;}
+            // The second independent HTTPS request must carry a real response body through Xray.
+            phase="PROBE_PAYLOAD";
+            c=probe("https://example.com/?edge="+UUID.randomUUID(),proxy);
+            try{
+                int code=c.getResponseCode();o.detail+="HTTPS payload status: "+code+"\n";
+                if(code!=200){o.state="PROBE_PAYLOAD_HTTP_"+code;return o;}
+                ByteArrayOutputStream body=new ByteArrayOutputStream();
+                long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(20);
+                try(InputStream in=c.getInputStream()){
+                    byte[] buf=new byte[4096];int n;
+                    while((n=in.read(buf))!=-1){
+                        if(cancelled.get()){o.state="CANCELLED";return o;}
+                        if(System.nanoTime()>deadline){o.state="PROBE_PAYLOAD_TIMEOUT";return o;}
+                        if(body.size()+n>65536){o.state="PROBE_PAYLOAD_LIMIT";return o;}
+                        body.write(buf,0,n);
+                    }
+                }
+                o.detail+="HTTPS payload bytes: "+body.size()+"\n";
+                if(!new String(body.toByteArray(),StandardCharsets.UTF_8).contains("Example Domain")){
+                    o.state="PROBE_PAYLOAD_UNVERIFIED";return o;
+                }
+            }finally{c.disconnect();}
+            if(cancelled.get()){o.state="CANCELLED";return o;}
+            if(!p.isAlive()){o.state="CORE_EXITED";return o;}
             o.state="REAL_OK";return o;
         }catch(Exception e){o.state=phase+"_FAIL";o.detail+=clean(e.toString(),uuid)+"\n";return o;}
-        finally{stop(p);String d=detail(log,uuid);o.detail+="Xray log (tail, redacted):\n"+(d.isEmpty()?"[no core output]":d);o.elapsed=Probe.ms(t);if(cfg!=null)cfg.delete();if(log!=null)log.delete();}
+        finally{stop(p);String d=detail(log,uuid);o.detail+="Diagnosis: "+diagnose(o.state,o.detail+"\n"+d)+"\nXray log (tail, redacted):\n"+(d.isEmpty()?"[no core output]":d);o.elapsed=Probe.ms(t);if(cfg!=null)cfg.delete();if(log!=null)log.delete();}
     }
     String run(Probe.Result r,String host,String path,String uuid,String fingerprint,File output,AtomicBoolean cancelled){
         try{
