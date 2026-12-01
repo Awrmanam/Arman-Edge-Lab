@@ -47,7 +47,7 @@ final class RealCheck {
         if(!"xhttp".equals(q.get("type"))||!"tls".equals(q.get("security"))||!"none".equals(q.getOrDefault("encryption","none")))throw new IllegalArgumentException("Reference supports VLESS + XHTTP + TLS, encryption=none");
         if(!Arrays.asList("0","false","").contains(q.getOrDefault("allowInsecure","0"))||!Arrays.asList("0","false","").contains(q.getOrDefault("insecure","0")))throw new IllegalArgumentException("Insecure TLS is not supported");
         r.sni=q.getOrDefault("sni",r.address);r.host=q.getOrDefault("host","");r.path=q.getOrDefault("path","/");r.mode=q.getOrDefault("mode","auto");
-        if(r.sni.matches("(?s).*[\u0000-\u0020\u007f].*")||r.host.matches("(?s).*[\u0000-\u0020\u007f].*"))throw new IllegalArgumentException("Invalid TLS or HTTP hostname");
+        if(r.sni.chars().anyMatch(c->c<=32||c==127)||r.host.chars().anyMatch(c->c<=32||c==127))throw new IllegalArgumentException("Invalid TLS or HTTP hostname");
         if(!Arrays.asList("auto","packet-up","stream-up","stream-one").contains(r.mode))throw new IllegalArgumentException("Unsupported XHTTP mode");
         if(!r.path.startsWith("/")||r.path.indexOf('\r')>=0||r.path.indexOf('\n')>=0)throw new IllegalArgumentException("Invalid XHTTP path");
         JSONObject tls=obj("serverName",r.sni);
