@@ -1,0 +1,43 @@
+name: Build Android APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Verify and package Android Xray core
+        run: bash tools/fetch-core.sh
+      - name: Compile and run pure-Java diagnostic tests
+        run: bash tools/test.sh
+      - name: Assemble APK
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Verify APK signature and embedded core
+        run: |
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"
+          unzip -l "$APK" | grep 'lib/arm64-v8a/libxray.so'
+          cp "$APK" Arman-Edge-Lab.apk
+          sha256sum Arman-Edge-Lab.apk > Arman-Edge-Lab.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Arman-Edge-Lab-Android
+          path: |
+            Arman-Edge-Lab.apk
+            Arman-Edge-Lab.apk.sha256
+          if-no-files-found: error
