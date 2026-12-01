@@ -5,7 +5,9 @@ import org.json.*;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
 
 final class RealCheck {
@@ -13,6 +15,9 @@ final class RealCheck {
     RealCheck(Context c){context=c;}
     private static JSONObject obj(Object... a) throws JSONException {JSONObject j=new JSONObject();for(int i=0;i<a.length;i+=2)j.put((String)a[i],a[i+1]);return j;}
     private static JSONArray arr(Object... a){JSONArray j=new JSONArray();for(Object o:a)j.put(o);return j;}
+    private static JSONObject wrap(JSONObject outbound,int port,String level)throws JSONException{
+        return obj("log",obj("loglevel",level),"inbounds",arr(obj("listen","127.0.0.1","port",port,"protocol","http","settings",obj())),"outbounds",arr(outbound));
+    }
     JSONObject config(Probe.Result r,String host,String path,String uuid,int port,String fingerprint) throws JSONException {
         JSONObject tls=obj("serverName",r.sni,"alpn",arr(r.alpn),"fingerprint",fingerprint);
         if(!r.vcn.equals(r.sni)) tls.put("verifyPeerCertByName",r.vcn);
@@ -22,40 +27,91 @@ final class RealCheck {
         }
         JSONObject settings=obj("vnext",arr(obj("address",r.ip,"port",443,"users",arr(obj("id",uuid,"encryption","none")))));
         JSONObject stream=obj("network","xhttp","security","tls","tlsSettings",tls,"xhttpSettings",obj("host",host,"path",path,"mode","auto","extra",obj("xPaddingBytes","100-1000")));
-        return obj("log",obj("loglevel","warning"),"inbounds",arr(obj("listen","127.0.0.1","port",port,"protocol","http","settings",obj())),"outbounds",arr(obj("protocol","vless","settings",settings,"streamSettings",stream)));
+        return wrap(obj("protocol","vless","settings",settings,"streamSettings",stream),port,"info");
+    }
+    static final class Reference {
+        JSONObject outbound; String uuid, address, sni, host, path, mode;
+        int port;
+    }
+    static Reference parseReference(String raw)throws Exception{
+        if(raw.length()>16384)throw new IllegalArgumentException("Link too long");
+        URI uri=new URI(raw.trim());
+        if(!"vless".equalsIgnoreCase(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()==null)throw new IllegalArgumentException("Paste one VLESS link, not a subscription URL");
+        Reference r=new Reference();r.uuid=uri.getUserInfo();
+        if(r.uuid.length()!=36||!UUID.fromString(r.uuid).toString().equalsIgnoreCase(r.uuid))throw new IllegalArgumentException("Invalid UUID");
+        r.address=uri.getHost();r.port=uri.getPort()==-1?443:uri.getPort();if(r.port<1||r.port>65535)throw new IllegalArgumentException("Invalid port");
+        Map<String,String> q=new LinkedHashMap<>();
+        if(uri.getRawQuery()!=null)for(String pair:uri.getRawQuery().split("&")){int sep=pair.indexOf('=');if(sep<0)continue;String k=URLDecoder.decode(pair.substring(0,sep),"UTF-8");String v=URLDecoder.decode(pair.substring(sep+1),"UTF-8");if(q.put(k,v)!=null)throw new IllegalArgumentException("Duplicate link option");}
+        Set<String> supported=new HashSet<>(Arrays.asList("type","security","encryption","host","path","sni","fp","alpn","mode","flow","extra","allowInsecure","insecure"));
+        for(String k:q.keySet())if(!supported.contains(k))throw new IllegalArgumentException("Link has an unsupported option; reference test was not started");
+        if(!"xhttp".equals(q.get("type"))||!"tls".equals(q.get("security"))||!"none".equals(q.getOrDefault("encryption","none")))throw new IllegalArgumentException("Reference supports VLESS + XHTTP + TLS, encryption=none");
+        if(!Arrays.asList("0","false","").contains(q.getOrDefault("allowInsecure","0"))||!Arrays.asList("0","false","").contains(q.getOrDefault("insecure","0")))throw new IllegalArgumentException("Insecure TLS is not supported");
+        r.sni=q.getOrDefault("sni",r.address);r.host=q.getOrDefault("host","");r.path=q.getOrDefault("path","/");r.mode=q.getOrDefault("mode","auto");
+        if(!Arrays.asList("auto","packet-up","stream-up","stream-one").contains(r.mode))throw new IllegalArgumentException("Unsupported XHTTP mode");
+        if(!r.path.startsWith("/")||r.path.indexOf('\r')>=0||r.path.indexOf('\n')>=0)throw new IllegalArgumentException("Invalid XHTTP path");
+        JSONObject tls=obj("serverName",r.sni);
+        if(q.containsKey("fp")&&!q.get("fp").isEmpty())tls.put("fingerprint",q.get("fp"));
+        if(q.containsKey("alpn")&&!q.get("alpn").isEmpty()){JSONArray a=new JSONArray();for(String p:q.get("alpn").split(",")){if(!p.equals("h2")&&!p.equals("http/1.1"))throw new IllegalArgumentException("Unsupported ALPN");a.put(p);}tls.put("alpn",a);}
+        JSONObject xhttp=obj("host",r.host,"path",r.path,"mode",r.mode);
+        // Keep the supported padding parameter without importing arbitrary nested endpoints or headers.
+        if(q.containsKey("extra")&&!q.get("extra").isEmpty()){JSONObject e=new JSONObject(q.get("extra"));Iterator<String> keys=e.keys();while(keys.hasNext())if(!keys.next().equals("xPaddingBytes"))throw new IllegalArgumentException("Unsupported XHTTP extra option");xhttp.put("extra",e);}
+        JSONObject user=obj("id",r.uuid,"encryption","none");if(q.containsKey("flow")&&!q.get("flow").isEmpty())user.put("flow",q.get("flow"));
+        JSONObject settings=obj("vnext",arr(obj("address",r.address,"port",r.port,"users",arr(user))));
+        r.outbound=obj("protocol","vless","settings",settings,"streamSettings",obj("network","xhttp","security","tls","tlsSettings",tls,"xhttpSettings",xhttp));
+        return r;
     }
     private static void stop(Process p){if(p==null)return;try{p.destroy();if(!p.waitFor(1,TimeUnit.SECONDS))p.destroyForcibly();}catch(Exception e){p.destroyForcibly();}}
-    private static String detail(File log){try(FileInputStream in=new FileInputStream(log)){byte[] b=new byte[4096];int n=in.read(b);return n<1?"":new String(b,0,n,StandardCharsets.UTF_8).replace('\n',' ');}catch(Exception e){return "";}}
-    String run(Probe.Result r,String host,String path,String uuid,String fingerprint,File output,java.util.concurrent.atomic.AtomicBoolean cancelled) {
-        File executable=new File(context.getApplicationInfo().nativeLibraryDir,"libxray.so");
-        if(!executable.isFile())return "CORE_MISSING";
-        Process p=null;File cfg=null,log=null;
+    static String clean(String s,String uuid){
+        if(uuid!=null&&!uuid.isEmpty())s=s.replace(uuid,"[redacted]");
+        s=s.replaceAll("(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","[redacted]");
+        s=s.replaceAll("(?i)vless://\\S+","[redacted-link]");
+        s=s.replaceAll("(?i)(authorization|password|token|secret|api[_-]?key)(\\s*[:=]\\s*)[^\\s,;]+","$1$2[redacted]");
+        return s;
+    }
+    private static String detail(File log,String uuid){if(log==null)return "";try(RandomAccessFile in=new RandomAccessFile(log,"r")){int n=(int)Math.min(in.length(),16384);in.seek(in.length()-n);byte[] b=new byte[n];in.readFully(b);return clean(new String(b,StandardCharsets.UTF_8),uuid);}catch(Exception e){return "";}}
+    private static final class Outcome {String state="NOT_RUN",detail="";long elapsed;}
+    private Outcome execute(JSONObject outbound,String uuid,AtomicBoolean cancelled){
+        Outcome o=new Outcome();File executable=new File(context.getApplicationInfo().nativeLibraryDir,"libxray.so");Process p=null;File cfg=null,log=null;String phase="CORE";long t=System.nanoTime();
         try{
+            if(!executable.isFile()){o.state="CORE_MISSING";return o;}
             int port;try(ServerSocket s=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){port=s.getLocalPort();}
-            cfg=File.createTempFile("core-",".json",context.getCacheDir()); log=File.createTempFile("core-",".log",context.getCacheDir());
-            JSONObject json=config(r,host,path,uuid,port,fingerprint);
-            try(FileOutputStream out=new FileOutputStream(cfg)){out.write(json.toString().getBytes(StandardCharsets.UTF_8));}
-            ProcessBuilder pb=new ProcessBuilder(executable.getAbsolutePath(),"run","-test","-config",cfg.getAbsolutePath());pb.redirectErrorStream(true).redirectOutput(log);p=pb.start();
-            if(!p.waitFor(8,TimeUnit.SECONDS))return "CONFIG_TIMEOUT";
-            if(p.exitValue()!=0){r.error=detail(log).replace(uuid,"[redacted]");return "CONFIG_FAIL";}
-            p=new ProcessBuilder(executable.getAbsolutePath(),"run","-config",cfg.getAbsolutePath()).redirectErrorStream(true).redirectOutput(log).start();
+            cfg=File.createTempFile("core-",".json",context.getCacheDir());log=File.createTempFile("core-",".log",context.getCacheDir());
+            try(FileOutputStream out=new FileOutputStream(cfg)){out.write(wrap(outbound,port,"debug").toString().getBytes(StandardCharsets.UTF_8));}
+            phase="CONFIG";
+            p=new ProcessBuilder(executable.getAbsolutePath(),"run","-test","-config",cfg.getAbsolutePath()).redirectErrorStream(true).redirectOutput(log).start();
+            if(!p.waitFor(8,TimeUnit.SECONDS)){o.state="CONFIG_TIMEOUT";return o;}
+            if(p.exitValue()!=0){o.state="CONFIG_FAIL";return o;}
+            phase="CORE_START";p=new ProcessBuilder(executable.getAbsolutePath(),"run","-config",cfg.getAbsolutePath()).redirectErrorStream(true).redirectOutput(log).start();
             boolean ready=false;
-            for(int i=0;i<30 && !cancelled.get();i++){
-                if(!p.isAlive()){r.error=detail(log).replace(uuid,"[redacted]");return "CORE_START_FAIL";}
+            for(int i=0;i<50&&!cancelled.get();i++){
+                if(!p.isAlive()){o.state="CORE_START_FAIL";return o;}
                 try(Socket s=new Socket()){s.connect(new InetSocketAddress("127.0.0.1",port),150);ready=true;break;}catch(IOException e){Thread.sleep(100);}
             }
-            if(!ready)return cancelled.get()?"CANCELLED":"CORE_START_TIMEOUT";
-            Proxy proxy=new Proxy(Proxy.Type.HTTP,new InetSocketAddress("127.0.0.1",port));
+            if(!ready){o.state=cancelled.get()?"CANCELLED":"CORE_START_TIMEOUT";return o;}
+            phase="PROXY_HTTPS";Proxy proxy=new Proxy(Proxy.Type.HTTP,new InetSocketAddress("127.0.0.1",port));
             for(int i=0;i<2;i++){
-                if(cancelled.get())return "CANCELLED";
+                if(cancelled.get()){o.state="CANCELLED";return o;}
                 HttpsURLConnection c=(HttpsURLConnection)new URL("https://www.gstatic.com/generate_204").openConnection(proxy);
-                try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(7000);c.setReadTimeout(7000);c.setRequestProperty("Connection","close");if(c.getResponseCode()!=204)return "REAL_HTTP_"+c.getResponseCode();}finally{c.disconnect();}
+                try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(10000);c.setReadTimeout(10000);c.setRequestProperty("Connection","close");int code=c.getResponseCode();o.detail+="HTTPS attempt "+(i+1)+": "+code+"\n";if(code!=204){o.state="REAL_HTTP_"+code;return o;}}finally{c.disconnect();}
             }
-            String name="working-"+Integer.toUnsignedString((r.ip+r.sni+r.cipher+fingerprint).hashCode())+".json";
-            JSONObject export=config(r,host,path,uuid,10808,fingerprint);
-            try(FileOutputStream out=new FileOutputStream(new File(output,name))){out.write(export.toString(2).getBytes(StandardCharsets.UTF_8));}
-            return "REAL_OK";
-        }catch(Exception e){r.error=e.toString().replace(uuid,"[redacted]");return "REAL_FAIL";}
-        finally{stop(p);if(cfg!=null)cfg.delete();if(log!=null)log.delete();}
+            o.state="REAL_OK";return o;
+        }catch(Exception e){o.state=phase+"_FAIL";o.detail+=clean(e.toString(),uuid)+"\n";return o;}
+        finally{stop(p);String d=detail(log,uuid);o.detail+="Xray log (tail, redacted):\n"+(d.isEmpty()?"[no core output]":d);o.elapsed=Probe.ms(t);if(cfg!=null)cfg.delete();if(log!=null)log.delete();}
+    }
+    String run(Probe.Result r,String host,String path,String uuid,String fingerprint,File output,AtomicBoolean cancelled){
+        try{
+            JSONObject outbound=config(r,host,path,uuid,10808,fingerprint).getJSONArray("outbounds").getJSONObject(0);
+            Outcome o=execute(outbound,uuid,cancelled);r.realLog=o.detail;r.realMs=o.elapsed;
+            if(o.state.equals("REAL_OK")){
+                String name="working-"+Integer.toUnsignedString((r.ip+r.sni+r.cipher+fingerprint).hashCode())+".json";
+                try(FileOutputStream out=new FileOutputStream(new File(output,name))){out.write(wrap(outbound,10808,"warning").toString(2).getBytes(StandardCharsets.UTF_8));}
+            }
+            return o.state;
+        }catch(Exception e){r.realLog=clean(e.toString(),uuid);return "REAL_SETUP_FAIL";}
+    }
+    String reference(Reference r,File output,AtomicBoolean cancelled)throws Exception{
+        Outcome o=execute(r.outbound,r.uuid,cancelled);
+        if(o.state.equals("REAL_OK"))try(FileOutputStream out=new FileOutputStream(new File(output,"working-reference.json"))){out.write(wrap(r.outbound,10808,"warning").toString(2).getBytes(StandardCharsets.UTF_8));}
+        return clean("Reference endpoint: "+r.address+":"+r.port+"\nSNI: "+r.sni+"\nHost: "+r.host+"\nMode: "+r.mode+"\nResult: "+o.state+"\nElapsed: "+o.elapsed+"ms\n"+o.detail,r.uuid);
     }
 }

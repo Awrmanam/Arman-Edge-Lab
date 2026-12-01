@@ -18,10 +18,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
 
 public final class MainActivity extends Activity {
-    private EditText host,path,domains,vcn,uuid,manualIps,samples,budget;
+    private EditText host,path,domains,vcn,uuid,manualIps,samples,budget,referenceLink;
     private Spinner cipher,alpn,fp;
     private CheckBox real,rangeSample;
-    private Button start,stop,share,copyConfig;
+    private Button start,stop,share,copyConfig,referenceButton;
     private TextView status,results,network;
     private ProgressBar progress;
     private final AtomicBoolean cancelled=new AtomicBoolean();
@@ -42,7 +42,11 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle b){super.onCreate(b);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         ScrollView scroll=new ScrollView(this);layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);layout.setPadding(dp(18),dp(16),dp(18),dp(24));layout.setBackgroundColor(BG);scroll.addView(layout);setContentView(scroll);
         if(android.os.Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars());view.setPadding(bars.left,bars.top,bars.right,bars.bottom);return insets;});
-        layout.addView(label("Arman Edge Lab",27,TEXT));layout.addView(label("On-device network diagnostics • 0.1",13,MUTED));network=label(networkText(),13,ACCENT);layout.addView(network);
+        layout.addView(label("Arman Edge Lab",27,TEXT));layout.addView(label("On-device network diagnostics • 0.2",13,MUTED));network=label(networkText(),13,ACCENT);layout.addView(network);
+        heading("00  /  Quick reference test");
+        layout.addView(label("Paste your own original VLESS + XHTTP + TLS link. Tests the original endpoint directly, without the scan or TLS pre-filter. Unsupported link options are reported; TLS validation remains enabled.",13,MUTED));
+        referenceLink=field("Original VLESS link (not saved)","",3);referenceLink.setSaveEnabled(false);referenceLink.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD|InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        referenceButton=button("Test original VLESS link");referenceButton.setOnClickListener(v->beginReference());
         heading("01  /  Service and domain bank");
         String defaults="office.net\nwww.mozilla.org\nwww.python.org";try{defaults=asset("domains.txt");}catch(IOException ignored){}
         host=field("Your service host",prefs().getString("host",""),1);
@@ -53,7 +57,7 @@ public final class MainActivity extends Activity {
         vcn=field("Verification name override (blank = each SNI)",prefs().getString("vcn",""),1);
         manualIps=field("Extra IPv4 / IPv6 (optional, Fastly only)",prefs().getString("ips",""),2);
         heading("02  /  Scan controls");
-        rangeSample=check("Sample every listed IPv4 and IPv6 range",true);
+        rangeSample=check("Sample every listed IPv4 and IPv6 range",false);
         samples=field("Samples per CIDR (1–8)","2",1);samples.setInputType(InputType.TYPE_CLASS_NUMBER);
         budget=field("Max TLS pair tests per run (1–5000)","1000",1);budget.setInputType(InputType.TYPE_CLASS_NUMBER);
         cipher=select("TLS profile",Probe.PROFILES);alpn=select("ALPN",new String[]{"http/1.1","h2"});
@@ -74,7 +78,20 @@ public final class MainActivity extends Activity {
     private void saveSettings(){prefs().edit().putString("host",host.getText().toString()).putString("path",path.getText().toString()).putString("domains",domains.getText().toString()).putString("vcn",vcn.getText().toString()).putString("ips",manualIps.getText().toString()).apply();}
     static final class Settings{String host,path,vcn,uuid,cipher,alpn,fp,ips,network;List<String> domains;int samples,budget;boolean real,ranges;}
     private Settings settings(){Settings s=new Settings();s.host=Probe.domain(host.getText().toString());s.path=path.getText().toString().trim();if(!s.path.startsWith("/")||!s.path.matches("/[!-~]*"))throw new IllegalArgumentException("Path must start with / and contain no spaces");s.vcn=vcn.getText().toString().trim();if(!s.vcn.isEmpty())s.vcn=Probe.domain(s.vcn);s.uuid=uuid.getText().toString().trim();s.real=real.isChecked();if(s.real){if(s.uuid.length()!=36||!UUID.fromString(s.uuid).toString().equalsIgnoreCase(s.uuid))throw new IllegalArgumentException("Enter a valid UUID for real tests");}s.cipher=cipher.getSelectedItem().toString();s.alpn=alpn.getSelectedItem().toString();s.fp=fp.getSelectedItem().toString();s.ips=manualIps.getText().toString();s.ranges=rangeSample.isChecked();s.samples=Integer.parseInt(samples.getText().toString());s.budget=Integer.parseInt(budget.getText().toString());if(s.samples<1||s.samples>8||s.budget<1||s.budget>5000)throw new IllegalArgumentException("Sample or budget outside allowed range");Set<String> list=new LinkedHashSet<>();list.add(s.host);for(String d:domains.getText().toString().split("[\\s,;]+"))if(!d.isEmpty())list.add(Probe.domain(d));if(list.size()>500)throw new IllegalArgumentException("Max 500 domains per run");s.domains=new ArrayList<>(list);s.network=networkText();return s;}
-    private void begin(){if(running)return;final Settings s;try{s=settings();saveSettings();}catch(Exception e){toast(e.getMessage());return;}network.setText(s.network);if(s.network.contains("VPN active")){toast("Turn off VPN for a direct network scan");return;}cancelled.set(false);running=true;start.setEnabled(false);stop.setEnabled(true);share.setEnabled(false);copyConfig.setEnabled(false);results.setText("");new Thread(()->scan(s),"edge-scan").start();}
+    private void begin(){if(running)return;final Settings s;try{s=settings();saveSettings();}catch(Exception e){toast(e.getMessage());return;}network.setText(s.network);if(s.network.contains("VPN active")){toast("Turn off VPN for a direct network scan");return;}cancelled.set(false);running=true;start.setEnabled(false);referenceButton.setEnabled(false);stop.setEnabled(true);share.setEnabled(false);copyConfig.setEnabled(false);results.setText("");new Thread(()->scan(s),"edge-scan").start();}
+    private void beginReference(){
+        if(running)return;final RealCheck.Reference ref;
+        try{ref=RealCheck.parseReference(referenceLink.getText().toString());}catch(Exception e){toast("Invalid or unsupported VLESS reference link");line("Reference input: "+(e instanceof IllegalArgumentException && e.getMessage()!=null && e.getMessage().startsWith("Link has")?e.getMessage():"Only supported TLS/XHTTP VLESS links are accepted."));return;}
+        String net=networkText();network.setText(net);if(net.contains("VPN active")){toast("Turn off VPN for direct measurement");return;}
+        cancelled.set(false);running=true;start.setEnabled(false);referenceButton.setEnabled(false);stop.setEnabled(true);share.setEnabled(false);copyConfig.setEnabled(false);results.setText("");lastReport=null;
+        new Thread(()->{
+            File dir=new File(getFilesDir(),"reference-"+System.currentTimeMillis());dir.mkdirs();lastFolder=dir;String report;boolean ok=false;
+            update("Reference / Xray",0,1);
+            try{report=net+"\n"+new RealCheck(this).reference(ref,dir,cancelled);ok=report.contains("\nResult: REAL_OK\n");}catch(Exception e){report="Reference error: "+RealCheck.clean(e.toString(),ref.uuid);}
+            try{File file=new File(dir,"report.txt");try(FileOutputStream out=new FileOutputStream(file)){out.write(report.getBytes(StandardCharsets.UTF_8));}lastReport=file;}catch(Exception e){line("Could not save report");}
+            line(report);final boolean success=ok;runOnUiThread(()->{running=false;start.setEnabled(true);referenceButton.setEnabled(true);stop.setEnabled(false);share.setEnabled(lastReport!=null);copyConfig.setEnabled(success);progress.setProgress(1);status.setText(cancelled.get()?"Cancelled":success?"Reference: REAL_OK":"Reference failed — save report");});
+        },"edge-reference").start();
+    }
     private void update(String stage,int done,int total){runOnUiThread(()->{progress.setMax(Math.max(1,total));progress.setProgress(done);status.setText(stage+"   "+done+" / "+total);});}
     private void line(String s){runOnUiThread(()->{String old=results.getText().toString();if(old.length()>22000)old=old.substring(old.length()-14000);results.setText(old+s+"\n");});}
     private List<Probe.Range> ranges(List<String> notes)throws Exception{JSONObject data;try{HttpsURLConnection c=(HttpsURLConnection)new URL("https://api.fastly.com/public-ip-list").openConnection(java.net.Proxy.NO_PROXY);try{c.setConnectTimeout(5000);c.setReadTimeout(5000);try(InputStream in=c.getInputStream()){data=new JSONObject(read(in));}if(data.getJSONArray("addresses").length()==0)throw new IOException("Empty IP list");}finally{c.disconnect();}notes.add("Range source: live Fastly API");}catch(Exception e){data=new JSONObject(asset("ranges.json"));notes.add("Range source: bundled cached Fastly API snapshot, live API unavailable");}List<Probe.Range> list=new ArrayList<>();for(String key:new String[]{"addresses","ipv6_addresses"}){JSONArray a=data.optJSONArray(key);if(a!=null)for(int i=0;i<a.length();i++)list.add(new Probe.Range(a.getString(i)));}return list;}
@@ -83,7 +100,7 @@ public final class MainActivity extends Activity {
     static final class DNS {final String domain;final List<String> ips;DNS(String d,List<String> i){domain=d;ips=i;}}
     static final class Tcp {final String ip;final long delay;Tcp(String i,long d){ip=i;delay=d;}}
     private void scan(Settings s){List<String> notes=new ArrayList<>();List<Probe.Result> records=new ArrayList<>();File dir=new File(getFilesDir(),"scan-"+System.currentTimeMillis());dir.mkdirs();lastFolder=dir;int successes=0;try{
-        notes.add(s.network);notes.add("Service: "+s.host+s.path);notes.add("Profile: "+s.cipher+" / "+s.alpn);notes.add("Domain count: "+s.domains.size());List<Probe.Range> ranges=ranges(notes);notes.add("CIDRs: "+ranges.size());
+        notes.add(s.network);notes.add("Service: "+s.host+s.path);notes.add("Profile: "+s.cipher+" / "+s.alpn+" | Xray fingerprint: "+s.fp);notes.add("Domain count: "+s.domains.size());List<Probe.Range> ranges=ranges(notes);notes.add("CIDRs: "+ranges.size());
         List<DNS> resolved=stage("DNS",s.domains,d->{List<String> ips=new ArrayList<>();try{for(InetAddress a:InetAddress.getAllByName(d))if(Probe.inRanges(a,ranges))ips.add(a.getHostAddress());}catch(Exception ignored){}return new DNS(d,ips);});
         LinkedHashSet<String> all=new LinkedHashSet<>();for(DNS d:resolved)all.addAll(d.ips);
         if(s.ranges)for(Probe.Range r:ranges)for(int i=0;i<s.samples;i++)all.add(r.sample(i,s.samples));
@@ -98,11 +115,11 @@ public final class MainActivity extends Activity {
         List<Probe.Result> ok=new ArrayList<>();for(Probe.Result r:records)if(r.tlsOk)ok.add(r);ok.sort(Comparator.comparingLong(r->r.tls));notes.add("TLS verified: "+ok.size()+" / "+records.size());
         if(s.real&&!cancelled.get()){
             RealCheck core=new RealCheck(this);int total=Math.min(20,ok.size()),done=0;
-            for(Probe.Result r:ok.subList(0,total)){if(cancelled.get())break;update("Real Xray",done,total);r.real=core.run(r,s.host,s.path,s.uuid,s.fp,dir,cancelled);if(r.real.equals("REAL_OK"))successes++;line(r.line());done++;}
+            for(Probe.Result r:ok.subList(0,total)){if(cancelled.get())break;update("Real Xray",done,total);r.real=core.run(r,s.host,s.path,s.uuid,s.fp,dir,cancelled);if(r.real.equals("REAL_OK"))successes++;line(r.line());if(!r.realLog.isEmpty())line(r.realLog.substring(Math.max(0,r.realLog.length()-1800)));done++;}
             notes.add("Actual Xray tests: "+done+" / "+ok.size()+"; successful: "+successes);
         }else notes.add("Real Xray: not requested or cancelled");
     }catch(Exception e){notes.add("Scan error: "+e);line(e.toString());}
-    finally{notes.add(cancelled.get()?"Cancelled — partial results":"Run ended");try{File file=new File(dir,"report.txt");try(PrintWriter w=new PrintWriter(new OutputStreamWriter(new FileOutputStream(file),StandardCharsets.UTF_8))){for(String n:notes)w.println(n);for(Probe.Result r:records){w.println("---");w.println(r.line());w.println("VCN="+r.vcn+" | TCP="+r.tcp+"ms | "+r.version+" | "+r.cipher+" | ALPN="+r.alpn);w.println("SHA256="+r.sha);w.println("Subject="+r.subject+" | SAN="+r.san);}}lastReport=file;}catch(Exception e){line("Report error: "+e);}final int count=successes;final String summary=String.join("\n",notes);line(summary);runOnUiThread(()->{running=false;start.setEnabled(true);stop.setEnabled(false);share.setEnabled(lastReport!=null);copyConfig.setEnabled(count>0);status.setText(cancelled.get()?"Cancelled":"Finished • REAL_OK: "+count);});}}
+    finally{notes.add(cancelled.get()?"Cancelled — partial results":"Run ended");try{File file=new File(dir,"report.txt");try(PrintWriter w=new PrintWriter(new OutputStreamWriter(new FileOutputStream(file),StandardCharsets.UTF_8))){for(String n:notes)w.println(n);for(Probe.Result r:records){w.println("---");w.println(r.line());w.println("VCN="+r.vcn+" | TCP="+r.tcp+"ms | "+r.version+" | "+r.cipher+" | ALPN="+r.alpn);w.println("SHA256="+r.sha);w.println("Subject="+r.subject+" | SAN="+r.san);if(!r.realLog.isEmpty()){w.println("Real test elapsed: "+r.realMs+"ms");w.println(r.realLog);}}}lastReport=file;}catch(Exception e){line("Report error: "+e);}final int count=successes;final String summary=String.join("\n",notes);line(summary);runOnUiThread(()->{running=false;start.setEnabled(true);referenceButton.setEnabled(true);stop.setEnabled(false);share.setEnabled(lastReport!=null);copyConfig.setEnabled(count>0);status.setText(cancelled.get()?"Cancelled":"Finished • REAL_OK: "+count);});}}
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){super.onActivityResult(requestCode,resultCode,data);if(requestCode!=41||resultCode!=RESULT_OK||data==null||data.getData()==null||lastReport==null)return;try(InputStream in=new FileInputStream(lastReport);OutputStream out=getContentResolver().openOutputStream(data.getData())){if(out==null)throw new IOException("Cannot open destination");byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1)out.write(b,0,n);toast("Report saved");}catch(Exception e){toast(e.toString());}}
     @Override protected void onDestroy(){cancelled.set(true);super.onDestroy();}
 }

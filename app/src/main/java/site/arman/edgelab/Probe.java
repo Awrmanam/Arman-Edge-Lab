@@ -46,6 +46,7 @@ public final class Probe {
     public static String version(String cipher){return cipher.startsWith("TLS_ECDHE")?"TLSv1.2":"TLSv1.3";}
     public static final class Result {
         public String ip,sni,vcn,cipher,alpn,version,sha="",subject="",san="",error="",state="TCP_FAIL",real="NOT_RUN";
+        public String realLog=""; public long realMs=-1;
         public long tcp=-1,tls=-1; public int http=0; public boolean tlsOk=false;
         public Result(String ip,String sni,String vcn,String cipher,String alpn){this.ip=ip;this.sni=sni;this.vcn=vcn;this.cipher=cipher;this.alpn=alpn;this.version=version(cipher);}
         public String line(){return ip+" | "+sni+" | "+state+" | TLS "+tls+"ms | "+real+(error.isEmpty()?"":" | "+error);}
