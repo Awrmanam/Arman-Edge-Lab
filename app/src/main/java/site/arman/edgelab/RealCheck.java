@@ -44,7 +44,7 @@ final class RealCheck {
         if(uri.getRawQuery()!=null)for(String pair:uri.getRawQuery().split("&")){int sep=pair.indexOf('=');if(sep<0)continue;String k=URLDecoder.decode(pair.substring(0,sep),"UTF-8");String v=URLDecoder.decode(pair.substring(sep+1),"UTF-8");if(q.put(k,v)!=null)throw new IllegalArgumentException("Duplicate link option");}
         Set<String> supported=new HashSet<>(Arrays.asList("type","security","encryption","host","path","sni","fp","alpn","mode","flow","extra","allowInsecure","insecure","pcs","vcn"));
         for(String k:q.keySet())if(!supported.contains(k))throw new IllegalArgumentException("Link has an unsupported option; reference test was not started");
-        if(!"xhttp".equals(q.get("type"))||!"tls".equals(q.get("security"))||!"none".equals(q.getOrDefault("encryption","none")))throw new IllegalArgumentException("Reference supports VLESS + XHTTP + TLS, encryption=none");
+        if(!"xhttp".equals(q.get("type"))||!"tls".equals(q.get("security")))throw new IllegalArgumentException("Reference supports VLESS + XHTTP + TLS");
         if(!Arrays.asList("0","false","").contains(q.getOrDefault("allowInsecure","0"))||!Arrays.asList("0","false","").contains(q.getOrDefault("insecure","0")))throw new IllegalArgumentException("Insecure TLS is not supported");
         r.sni=q.getOrDefault("sni",r.address);r.host=q.getOrDefault("host","");r.path=q.getOrDefault("path","/");r.mode=q.getOrDefault("mode","auto");
         if(r.sni.chars().anyMatch(c->c<=32||c==127)||r.host.chars().anyMatch(c->c<=32||c==127))throw new IllegalArgumentException("Invalid TLS or HTTP hostname");
@@ -62,7 +62,9 @@ final class RealCheck {
         JSONObject xhttp=obj("host",r.host,"path",r.path,"mode",r.mode);
         // Keep the supported padding parameter without importing arbitrary nested endpoints or headers.
         if(q.containsKey("extra")&&!q.get("extra").isEmpty()){JSONObject e=new JSONObject(q.get("extra"));if(e.has("mode")){if(!e.getString("mode").equals(r.mode))throw new IllegalArgumentException("Conflicting XHTTP mode");e.remove("mode");}Iterator<String> keys=e.keys();while(keys.hasNext())if(!keys.next().equals("xPaddingBytes"))throw new IllegalArgumentException("Unsupported XHTTP extra option");xhttp.put("extra",e);}
-        JSONObject user=obj("id",r.uuid,"encryption","none");if(q.containsKey("flow")&&!q.get("flow").isEmpty())user.put("flow",q.get("flow"));
+        String encryption=q.getOrDefault("encryption","none");
+        if(!encryption.equals("none")&&(!encryption.startsWith("mlkem768x25519plus.")||!encryption.matches("[A-Za-z0-9._+/=-]{1,4096}")))throw new IllegalArgumentException("Unsupported VLESS encryption");
+        JSONObject user=obj("id",r.uuid,"encryption",encryption);if(q.containsKey("flow")&&!q.get("flow").isEmpty())user.put("flow",q.get("flow"));
         JSONObject settings=obj("vnext",arr(obj("address",r.address,"port",r.port,"users",arr(user))));
         r.outbound=obj("protocol","vless","settings",settings,"streamSettings",obj("network","xhttp","security","tls","tlsSettings",tls,"xhttpSettings",xhttp));
         return r;
@@ -113,7 +115,8 @@ final class RealCheck {
             +"\nXHTTP mode: "+x.optString("mode","auto")+" | Path has query: "+x.optString("path").contains("?")
             +" | Padding: "+(extra==null?"core default":extra.optString("xPaddingBytes","core default"))+"\n";
     }
-    private Outcome execute(JSONObject outbound,String uuid,AtomicBoolean cancelled){
+    private Outcome execute(JSONObject outbound,String uuid,AtomicBoolean cancelled){return execute(outbound,uuid,cancelled,null,0,"");}
+    private Outcome execute(JSONObject outbound,String uuid,AtomicBoolean cancelled,RoundStats stats,int size,String expected){
         Outcome o=new Outcome();File executable=new File(context.getApplicationInfo().nativeLibraryDir,"libxray.so");Process p=null;File cfg=null,log=null;String phase="CORE";long t=System.nanoTime();
         try{
             if(!executable.isFile()){o.state="CORE_MISSING";return o;}
@@ -164,6 +167,33 @@ final class RealCheck {
             }finally{c.disconnect();}
             if(cancelled.get()){o.state="CANCELLED";return o;}
             if(!p.isAlive()){o.state="CORE_EXITED";return o;}
+            if(stats!=null){
+                phase="PROBE_TRANSFER";
+                String nonce=UUID.randomUUID().toString();
+                long traceStart=System.nanoTime();
+                String trace=smallGet("https://www.cloudflare.com/cdn-cgi/trace?edge="+nonce,proxy,16384,cancelled);
+                stats.delay=Probe.ms(traceStart);
+                for(String l:trace.split("\\n"))if(l.startsWith("ip=")){stats.exit=l.substring(3).trim();break;}
+                if(!stats.exit.matches("[0-9a-fA-F:.]{3,64}")||(!stats.exit.contains(".")&&!stats.exit.contains(":"))){o.state="EXIT_UNVERIFIED";return o;}
+                if(!expected.isEmpty()&&!InetAddress.getByName(expected).equals(InetAddress.getByName(stats.exit))){o.state="EXIT_MISMATCH";return o;}
+                long downStart=System.nanoTime();
+                c=probe("https://speed.cloudflare.com/__down?bytes="+size+"&edge="+nonce,proxy);
+                try{c.setRequestProperty("Accept-Encoding","identity");if(c.getResponseCode()!=200){o.state="DOWNLOAD_HTTP_"+c.getResponseCode();return o;}
+                    int n=consume(c.getInputStream(),size,cancelled);
+                    if(n!=size){o.state="DOWNLOAD_SHORT";return o;}
+                }finally{c.disconnect();}
+                stats.down=8.0*size/Math.max(1,Probe.ms(downStart))/1000.0;
+                long upStart=System.nanoTime();
+                c=probe("https://speed.cloudflare.com/__up?edge="+nonce,proxy);
+                try{c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(size);c.setRequestProperty("Content-Type","application/octet-stream");
+                    byte[] data=new byte[8192];java.security.SecureRandom rng=new java.security.SecureRandom();
+                    try(OutputStream out=c.getOutputStream()){for(int left=size;left>0;){if(cancelled.get())throw new InterruptedIOException("Cancelled");rng.nextBytes(data);int count=Math.min(data.length,left);out.write(data,0,count);left-=count;}}
+                    int code=c.getResponseCode();if(code<200||code>=300){o.state="UPLOAD_HTTP_"+code;return o;}
+                    consume(c.getInputStream(),65536,cancelled);
+                }finally{c.disconnect();}
+                stats.up=8.0*size/Math.max(1,Probe.ms(upStart))/1000.0;
+            }
+            if(cancelled.get()){o.state="CANCELLED";return o;}
             o.state="REAL_OK";return o;
         }catch(Exception e){o.state=phase+"_FAIL";o.detail+=clean(e.toString(),uuid)+"\n";return o;}
         finally{stop(p);String d=detail(log,uuid);o.detail+="Diagnosis: "+diagnose(o.state,o.detail+"\n"+d)+"\nXray log (tail, redacted):\n"+(d.isEmpty()?"[no core output]":d);o.elapsed=Probe.ms(t);if(cfg!=null)cfg.delete();if(log!=null)log.delete();}
@@ -183,5 +213,37 @@ final class RealCheck {
         Outcome o=execute(r.outbound,r.uuid,cancelled);
         if(o.state.equals("REAL_OK"))try(FileOutputStream out=new FileOutputStream(new File(output,"working-reference.json"))){out.write(wrap(r.outbound,10808,"warning").toString(2).getBytes(StandardCharsets.UTF_8));}
         return clean("Reference endpoint: "+r.address+":"+r.port+"\nSNI: "+r.sni+"\nHost: "+r.host+"\nMode: "+r.mode+"\nResult: "+o.state+"\nElapsed: "+o.elapsed+"ms\n"+o.detail,r.uuid);
+    }
+
+    private static byte[] bounded(InputStream in,int max,AtomicBoolean cancelled)throws IOException{
+        try(InputStream src=in;ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            byte[] buf=new byte[8192];int n;long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(25);
+            while((n=src.read(buf))!=-1){if(cancelled.get()||System.nanoTime()>until)throw new InterruptedIOException("Cancelled or deadline");if(out.size()+n>max)throw new IOException("Response exceeded bound");out.write(buf,0,n);}return out.toByteArray();
+        }
+    }
+    private static int consume(InputStream in,int max,AtomicBoolean cancelled)throws IOException{
+        try(InputStream src=in){int total=0,n;byte[] b=new byte[8192];long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(25);
+            while((n=src.read(b))!=-1){if(cancelled.get()||System.nanoTime()>until)throw new InterruptedIOException("Cancelled or deadline");total+=n;if(total>max)throw new IOException("Response exceeded bound");}return total;}
+    }
+    private static String smallGet(String url,Proxy proxy,int max,AtomicBoolean cancelled)throws IOException{
+        HttpsURLConnection c=probe(url,proxy);try{int code=c.getResponseCode();if(code!=200)throw new IOException("Trace HTTP "+code);return new String(bounded(c.getInputStream(),max,cancelled),StandardCharsets.UTF_8);}finally{c.disconnect();}
+    }
+    private static final class RoundStats {String exit="";long delay;double down,up;}
+    static final class Measurement {
+        String state="FAIL",error="",exits="";int ok,rounds;long delay;double down,up;
+        boolean passed(){return state.equals("PASS")||state.equals("TRANSFER_OK");}
+    }
+    Measurement measure(Reference ref,int rounds,int size,String expected,AtomicBoolean cancelled){
+        Measurement m=new Measurement();m.rounds=rounds;Set<String> ips=new LinkedHashSet<>();
+        long ms=0;double down=0,up=0;String last="";
+        for(int i=0;i<rounds&&!cancelled.get();i++){
+            RoundStats s=new RoundStats();Outcome o=execute(ref.outbound,ref.uuid,cancelled,s,size,expected);
+            if(!s.exit.isEmpty())ips.add(s.exit);
+            if(o.state.equals("REAL_OK")){m.ok++;ms+=s.delay;down+=s.down;up+=s.up;}
+            else{last=o.state;m.error=o.state+" / "+diagnose(o.state,o.detail);if(o.state.startsWith("CONFIG_")||o.state.startsWith("CORE_MISSING"))break;}
+        }
+        m.exits=String.join(",",ips);if(m.ok>0){m.delay=ms/m.ok;m.down=down/m.ok;m.up=up/m.ok;}
+        m.state=cancelled.get()?"CANCELLED":m.ok==rounds?(expected.isEmpty()?"TRANSFER_OK":"PASS"):m.ok>0?"PARTIAL":last.equals("EXIT_MISMATCH")?"EXIT_MISMATCH":"FAIL";
+        return m;
     }
 }

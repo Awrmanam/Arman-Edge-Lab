@@ -32,3 +32,19 @@ python3 tools/audit_fastly.py --service-id YOUR_SERVICE_ID --host YOUR_SERVICE_H
 The audit inventories the active version's domains and static backends, including TLS settings, host override and timeout metadata. It emits only configuration evidence, never REAL_OK. Dynamic backend selection, custom VCL, versionless domains and WAF behavior require separate inspection. It does not retrieve backend private keys or print the API token. Treat reports as private because they contain service topology.
 
 References: https://www.fastly.com/documentation/reference/api/services/backend/ and https://xtls.github.io/en/config/transports/tls.html
+
+
+## 0.8.0 — Discovery workspace (V8)
+
+Native Android 10+ ARM64, no Termux or remote scan server. Import a VLESS/XHTTP/TLS reference profile for a service you are authorized to test. The original profile is tested before bounded discovery. Only destination address and SNI change; existing pin, verification name, transport, encryption and fingerprint settings are preserved. No new certificate is automatically trusted. The original diagnostic screen remains accessible.
+
+- On-device network detection; an active system VPN or network change aborts discovery.
+- Tranco top-domain list (bounded reading, cached daily), rotating root families, Cert Spotter CT queries with bounded pagination and rate-limit handling, and offline root bank. Domain DNS classification is evidence, not proof of CDN ownership.
+- Official Fastly DNS pools and validated range snapshot/live API. No exhaustive address sweeps. Manual IPs must be in the listed ranges.
+- Independent IP and SNI axes followed by a bounded cross-check of successful axes; Domain focus fixes the reference IP while testing more names.
+- Real Xray: HTTPS reachability and body verification, exit-IP observation, bounded actual download/upload, and one or three independent rounds. PASS requires all rounds and the specified exit IP; TRANSFER_OK means all rounds passed without an expected-IP comparison. Speed endpoints can fail independently of the tunnel; a failed test is not conclusive.
+- Local SQLite measurement history, recent same-profile/network cache (success six hours, failures 30 minutes), explicit retest by unchecking reuse. Cache is not proof of current connectivity. Source metadata and timestamps are exported without UUIDs or full links; VLESS copy is an explicit action.
+- Four bounded profiles with a payload estimate. A foreground scan stops when leaving the activity or on a network change; completed measurements remain available. No telemetry or automatic changes to CDN services.
+- Android CI builds a debug APK, not a production-signed release. Physical device and live ISP validation are still required. HTTPS probes use Cloudflare speed endpoints, trace and other public test sites; direct network access to online discovery sources may be unavailable, so cached/bundled data is used. CT queries, DNS and probe destinations are public network requests. Do not use this tool on services you lack permission to test.
+
+Sources: https://tranco-list.eu/ ; https://sslmate.com/help/reference/ct_search_api_v1 ; https://www.fastly.com/documentation/guides/concepts/routing-traffic-to-fastly/
