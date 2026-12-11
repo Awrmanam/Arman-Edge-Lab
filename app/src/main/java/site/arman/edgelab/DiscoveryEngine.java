@@ -30,7 +30,7 @@ final class DiscoveryEngine {
     }
     static final class Options {
         String link,expected="",roots="",ips="";
-        boolean online=true,pools=true,resume=true;
+        boolean online=true,pools=true,resume=true,referenceOnly=false;
         int maxIps=12,maxSnis=48,maxTests=24,rounds=3,bytes=262144;
     }
     static final class Row {
@@ -218,7 +218,7 @@ final class DiscoveryEngine {
         }}
         if(!baseline&&exhausted(o))return null;
         if(!baseline)freshTests++;
-        listener.progress("Xray traffic test",freshTests+(baseline?0:1),o.maxTests+1);
+        listener.progress(baseline?"Testing reference":"Xray traffic test",baseline?0:freshTests+1,o.referenceOnly?1:o.maxTests+1);
         String link=baseline?o.link:variant(o.link,addr,sni);
         RealCheck.Reference r=RealCheck.parseReference(link);
         RealCheck.Measurement m=new RealCheck(context).measure(r,o.rounds,o.bytes,o.expected,cancelled);
@@ -232,12 +232,13 @@ final class DiscoveryEngine {
             if(o.maxIps<1||o.maxIps>64||o.maxSnis<1||o.maxSnis>256||o.maxTests<1||o.maxTests>120||(o.rounds!=1&&o.rounds!=3)||(o.bytes!=262144&&o.bytes!=1048576))throw new IllegalArgumentException("Invalid scan budget");
             if(!o.expected.isEmpty()&&(!o.expected.matches("[0-9a-fA-F:.]{3,64}")||(!o.expected.contains(".")&&!o.expected.contains(":"))))throw new IllegalArgumentException("Expected exit must be an IP literal");
             RealCheck.Reference ref=RealCheck.parseReference(o.link);
-            if(ref.port!=443)throw new IllegalArgumentException("Discovery supports Fastly port 443");
+            if(!o.referenceOnly&&ref.port!=443)throw new IllegalArgumentException("Discovery supports Fastly port 443");
             result.scope=scope(o.link,networkText+"|"+network.toString(),o.expected,o.rounds,o.bytes);
             listener.note("Network: "+networkText+" • no system VPN");
             listener.note("Original configuration is tested first; its pin, Host, path, encryption and TLS options are preserved.");
             if(!ref.outbound.getJSONObject("streamSettings").getJSONObject("tlsSettings").has("pinnedPeerCertSha256"))listener.note("No explicit PCS in reference. Normal certificate verification remains active; alternate names may fail.");
             Row baseline=measure(o,result.scope,ref.address,ref.sni,"Original",true);
+            if(o.referenceOnly)return result;
             if(baseline!=null&&!baseline.passed()){listener.note("Reference did not pass; bounded discovery continues. Failure may be the probe site or the route.");if(baseline.error.startsWith("CONFIG_")||baseline.error.contains("CORE_MISSING"))throw new IOException("Reference core/configuration is not usable");}
             discover(o,ref);
             if(ipBank.isEmpty()||sniBank.isEmpty())throw new IOException("No eligible discovery candidates; import a working Fastly link or add authorized IPs.");

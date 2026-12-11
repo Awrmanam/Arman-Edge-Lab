@@ -48,3 +48,7 @@ Native Android 10+ ARM64, no Termux or remote scan server. Import a VLESS/XHTTP/
 - Android CI builds a debug APK, not a production-signed release. Physical device and live ISP validation are still required. HTTPS probes use Cloudflare speed endpoints, trace and other public test sites; direct network access to online discovery sources may be unavailable, so cached/bundled data is used. CT queries, DNS and probe destinations are public network requests. Do not use this tool on services you lack permission to test.
 
 Sources: https://tranco-list.eu/ ; https://sslmate.com/help/reference/ct_search_api_v1 ; https://www.fastly.com/documentation/guides/concepts/routing-traffic-to-fastly/
+
+## 0.9.0 — usability refresh
+
+Visible VLESS input by default (optional hide), independent Scan / Results / Settings pages, inline link validation, direct reference-only traffic testing, copy all successful links, reduced view rebuilding while scanning, and fresh measurements by default. Existing Xray discovery and certificate validation behavior is preserved. The profile is not stored in preferences. Device validation remains required.
